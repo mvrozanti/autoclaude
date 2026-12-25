@@ -104,6 +104,16 @@ func TestCheckRateLimit_TimeFormats(t *testing.T) {
 			content:  "Context 50% │ Usage ⚠ Limit reached (resets 120m)",
 			wantTime: "120m",
 		},
+		{
+			name:     "weekly limit date+time+tz",
+			content:  "You've hit your weekly limit · resets Dec 26, 5pm (America/Sao_Paulo)" + live,
+			wantTime: "Dec 26, 5pm",
+		},
+		{
+			name:     "status bar relative with days",
+			content:  "Context 97% │ Usage ⚠ Limit reached (resets in 1d 3h)",
+			wantTime: "1d 3h",
+		},
 	}
 
 	for _, tc := range cases {
@@ -275,6 +285,25 @@ func TestCheckRateLimit_TZAware(t *testing.T) {
 	loc, _ := time.LoadLocation("America/Sao_Paulo")
 	if h := status.ResetTime.In(loc).Hour(); h != 19 {
 		t.Errorf("ResetTime in America/Sao_Paulo = %dh, want 19h", h)
+	}
+}
+
+func TestCheckRateLimit_WeeklyDateTZ(t *testing.T) {
+	content := "You've hit your weekly limit · resets Dec 26, 5pm (America/Sao_Paulo)\nContext 97% │ Usage ⚠ Limit reached"
+	status := CheckRateLimit(content)
+	if !status.IsLimited {
+		t.Fatal("expected IsLimited=true")
+	}
+	if status.ResetsAt != "Dec 26, 5pm" {
+		t.Errorf("ResetsAt = %q, want 'Dec 26, 5pm'", status.ResetsAt)
+	}
+	if status.ResetTime.IsZero() {
+		t.Fatal("expected ResetTime set")
+	}
+	loc, _ := time.LoadLocation("America/Sao_Paulo")
+	rt := status.ResetTime.In(loc)
+	if rt.Month() != time.December || rt.Day() != 26 || rt.Hour() != 17 {
+		t.Errorf("ResetTime = %v, want Dec 26 17:00 America/Sao_Paulo", rt)
 	}
 }
 

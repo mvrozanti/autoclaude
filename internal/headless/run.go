@@ -17,27 +17,7 @@ import (
 
 const (
 	pollInterval = 3 * time.Second
-
-	// probeMinIdle is how long a pane must have been continuously rate-limited
-	// before probing begins. Stops us from interrupting a freshly-limited pane
-	// where the user might still be composing a follow-up.
-	probeMinIdle = 5 * time.Minute
 )
-
-// probeBackoff returns how long to wait before the next probe after `n` failed
-// probes. Schedule: 5m, 10m, 15m, 30m, then 30m forever.
-func probeBackoff(n int) time.Duration {
-	schedule := []time.Duration{
-		5 * time.Minute,
-		10 * time.Minute,
-		15 * time.Minute,
-		30 * time.Minute,
-	}
-	if n >= len(schedule) {
-		return schedule[len(schedule)-1]
-	}
-	return schedule[n]
-}
 
 // Run starts the headless polling loop. Blocks until SIGINT/SIGTERM.
 func Run(testPattern string) error {
@@ -152,36 +132,29 @@ func (s *state) processPane(p *tmux.Pane, testPattern string) {
 		p.ContinueSent = false
 		p.MenuHandled = false
 		p.LimitedSince = now
-		p.ProbeAt = now.Add(probeBackoff(0))
-		p.ProbeCount = 0
 		mode := "wait-for-captured-reset"
 		if status.ResetTime.IsZero() {
-			mode = fmt.Sprintf("probe-from=+%s", probeBackoff(0))
+			mode = "wait-for-limit-to-clear"
 		}
 		s.logger.Printf("INFO pane=%s rate-limited menu=%v resets=%q %s",
 			p.Location(), status.MenuShown, status.ResetsAt, mode)
 	}
 
 	if wasLimited && !status.IsLimited {
-		s.logger.Printf("INFO pane=%s rate-limit cleared (duration=%s probes=%d)",
-			p.Location(), now.Sub(p.LimitedSince).Round(time.Second), p.ProbeCount)
+		if p.Mode == tmux.ModeContinueOnRateLimit && !p.ContinueSent {
+			s.sendContinue(p, "limit-cleared")
+		}
+		s.logger.Printf("INFO pane=%s rate-limit cleared (duration=%s)",
+			p.Location(), now.Sub(p.LimitedSince).Round(time.Second))
 		s.clearLimitState(p)
 	}
 
 	if p.IsRateLimited && p.Mode == tmux.ModeContinueOnRateLimit {
 		if status.MenuShown {
-			if p.MenuHandled {
-				// Menu re-rendered after we dismissed → previous probe (or
-				// claude's own retry) was rejected. Count it as a failed
-				// probe and reset menu state so we dismiss again below.
-				p.ProbeCount++
-				p.ProbeAt = now.Add(probeBackoff(p.ProbeCount))
-				s.logger.Printf("INFO pane=%s probe-failed (count=%d next-probe=+%s)",
-					p.Location(), p.ProbeCount, probeBackoff(p.ProbeCount))
-				p.MenuHandled = false
+			if !p.MenuHandled {
+				s.dismissMenu(p, content)
+				p.MenuHandled = true
 			}
-			s.dismissMenu(p, content)
-			p.MenuHandled = true
 			return
 		}
 
@@ -195,16 +168,11 @@ func (s *state) processPane(p *tmux.Pane, testPattern string) {
 			return
 		}
 
-		// No captured reset time — probe with backoff to discover when the
-		// limit lifts. Gated on probeMinIdle so freshly-limited panes don't
-		// get interrupted while the user might still be composing.
-		if !p.ContinueSent && now.After(p.ProbeAt) && now.Sub(p.LimitedSince) >= probeMinIdle {
-			s.sendContinue(p, fmt.Sprintf("probe-%d", p.ProbeCount))
-			// Don't bump ProbeCount yet; bump only if next tick shows menu
-			// re-render (failure). On success, IsRateLimited goes false and
-			// state clears via the wasLimited→!IsLimited branch above.
-			p.ProbeAt = now.Add(probeBackoff(p.ProbeCount + 1))
-		}
+		// No captured reset time — do NOT probe by sending "continue". A
+		// "continue" into a still-limited session only re-triggers the limit
+		// message (and, before the limit-guard hook, burned quota). The poll
+		// loop already detects the limit clearing via the ⚠ indicator;
+		// resume happens there ("limit-cleared").
 	}
 
 	if testPattern != "" && strings.Contains(content, testPattern) &&

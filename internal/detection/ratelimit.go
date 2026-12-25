@@ -1,6 +1,7 @@
 package detection
 
 import (
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,18 +17,28 @@ type RateLimitStatus struct {
 	MenuShown bool // Blocking picker visible (need to select option 2)
 }
 
+// limitPrefix matches "You've hit your limit", the newer "You've hit your
+// weekly limit" / "You've hit your 5-hour limit", and the status-bar
+// "Limit reached" wording.
+const limitPrefix = `(?:hit\s+your\s+(?:\S+\s+)?limit|limit\s+reached)`
+
 // Reset-time patterns, ordered by specificity.
-//   0: TZ-aware absolute, e.g. "You've hit your limit · resets 7:10pm (America/Sao_Paulo)"
-//   1: status-line relative, e.g. "Usage ⚠ Limit reached (resets in 3h 10m)" / "(resets in 47m)"
-//   2: bare absolute, e.g. "You've hit your limit · resets 10pm"
-//   3: bare absolute, "limit reached" prefix
-//   4: minutes-remaining, e.g. "(resets 8m)"
+//
+//	0: TZ-aware absolute, e.g. "You've hit your limit · resets 7:10pm (America/Sao_Paulo)"
+//	1: status-line relative, e.g. "Usage ⚠ Limit reached (resets in 3h 10m)" / "(resets in 47m)"
+//	2: bare absolute, e.g. "You've hit your limit · resets 10pm"
+//	3: bare absolute, "limit reached" prefix
+//	4: minutes-remaining, e.g. "(resets 8m)"
+//	5: TZ-aware date+time, e.g. "You've hit your weekly limit · resets Dec 26, 5pm (America/Sao_Paulo)"
+//	6: status-line relative with days, e.g. "Usage ⚠ Limit reached (resets in 1d 3h)"
 var rateLimitPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)(?:hit\s+your\s+limit|limit\s+reached)[^\n]*?resets?\s+(\d{1,2}(?::\d{2})?\s*[ap]m)\s*\(([A-Za-z_/+\-0-9]+)\)`),
-	regexp.MustCompile(`(?i)(?:hit\s+your\s+limit|limit\s+reached)[^\n]*?resets?\s+in\s+(?:(\d+)\s*h\s*)?(\d+)\s*m\b`),
-	regexp.MustCompile(`(?i)hit\s+your\s+limit.*?resets?\s+(\d{1,2}(?::\d{2})?\s*[ap]m)`),
+	regexp.MustCompile(`(?i)` + limitPrefix + `[^\n]*?resets?\s+(\d{1,2}(?::\d{2})?\s*[ap]m)\s*\(([A-Za-z_/+\-0-9]+)\)`),
+	regexp.MustCompile(`(?i)` + limitPrefix + `[^\n]*?resets?\s+in\s+(?:(\d+)\s*h\s*)?(\d+)\s*m\b`),
+	regexp.MustCompile(`(?i)hit\s+your\s+(?:\S+\s+)?limit.*?resets?\s+(\d{1,2}(?::\d{2})?\s*[ap]m)`),
 	regexp.MustCompile(`(?i)limit\s+reached.*?resets?\s+(\d{1,2}(?::\d{2})?\s*[ap]m)`),
-	regexp.MustCompile(`(?i)(?:hit\s+your\s+limit|limit\s+reached).*?resets?\s+(\d{1,3})m\b`),
+	regexp.MustCompile(`(?i)` + limitPrefix + `.*?resets?\s+(\d{1,3})m\b`),
+	regexp.MustCompile(`(?i)` + limitPrefix + `[^\n]*?resets?\s+([a-z]{3,9}\s+\d{1,2},\s*\d{1,2}(?::\d{2})?\s*[ap]m)\s*\(([A-Za-z_/+\-0-9]+)\)`),
+	regexp.MustCompile(`(?i)` + limitPrefix + `[^\n]*?resets?\s+in\s+(\d+)\s*d\b(?:\s*(\d+)\s*h\b)?(?:\s*(\d+)\s*m\b)?`),
 }
 
 // Picker shown by Claude Code v2.1.x after hitting the rate limit:
@@ -157,6 +168,58 @@ func CheckRateLimit(content string) RateLimitStatus {
 			MenuShown: menu,
 		}
 
+	case 5:
+		resetStr := match[1]
+		tzName := match[2]
+		loc, err := time.LoadLocation(tzName)
+		if err != nil {
+			loc = now.Location()
+		}
+		resetTime, perr := parseMonthDayTime(resetStr, loc)
+		if perr != nil {
+			return RateLimitStatus{IsLimited: true, ResetsAt: resetStr, MenuShown: menu}
+		}
+		return RateLimitStatus{
+			IsLimited: true,
+			ResetsAt:  resetStr,
+			ResetTime: resetTime,
+			TimeUntil: resetTime.Sub(now),
+			MenuShown: menu,
+		}
+
+	case 6:
+		var days, hours, minutes int
+		if match[1] != "" {
+			days, _ = strconv.Atoi(match[1])
+		}
+		if match[2] != "" {
+			hours, _ = strconv.Atoi(match[2])
+		}
+		if match[3] != "" {
+			minutes, _ = strconv.Atoi(match[3])
+		}
+		dur := time.Duration(days)*24*time.Hour +
+			time.Duration(hours)*time.Hour +
+			time.Duration(minutes)*time.Minute
+		resetTime := now.Add(dur)
+		parts := make([]string, 0, 3)
+		if days > 0 {
+			parts = append(parts, strconv.Itoa(days)+"d")
+		}
+		if hours > 0 {
+			parts = append(parts, strconv.Itoa(hours)+"h")
+		}
+		if minutes > 0 {
+			parts = append(parts, strconv.Itoa(minutes)+"m")
+		}
+		return RateLimitStatus{
+			IsLimited: true,
+			ResetsAt:  strings.Join(parts, " "),
+			ResetTime: resetTime,
+			TimeUntil: dur,
+			MenuShown: menu,
+		}
+
 	default:
 		resetStr := match[1]
 		resetTime, err := parseResetTimeInLocation(resetStr, now.Location())
@@ -221,6 +284,49 @@ func parseResetTimeInLocation(s string, loc *time.Location) (time.Time, error) {
 	combined := time.Date(now.Year(), now.Month(), now.Day(),
 		hour, minute, 0, 0, loc)
 	return combined.In(time.Local), nil
+}
+
+// monthIndex maps a (lowercase, at least 3 chars) month name to time.Month.
+var monthIndex = map[string]time.Month{
+	"jan": time.January, "feb": time.February, "mar": time.March,
+	"apr": time.April, "may": time.May, "jun": time.June,
+	"jul": time.July, "aug": time.August, "sep": time.September,
+	"oct": time.October, "nov": time.November, "dec": time.December,
+}
+
+// dateTimePattern matches "Dec 26, 5pm" / "Jan 2, 10:30am".
+var dateTimePattern = regexp.MustCompile(`(?i)^\s*([a-z]{3,9})\s+(\d{1,2}),?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*$`)
+
+// parseMonthDayTime parses a reset spec like "Dec 26, 5pm" in the given
+// location. The year is inferred from now, rolling forward when the date has
+// already passed this year (e.g. "Jan 2" read in late December).
+func parseMonthDayTime(s string, loc *time.Location) (time.Time, error) {
+	m := dateTimePattern.FindStringSubmatch(strings.ToLower(strings.TrimSpace(s)))
+	if m == nil {
+		return time.Time{}, fmt.Errorf("unparseable date-time %q", s)
+	}
+	mon, ok := monthIndex[m[1][:3]]
+	if !ok {
+		return time.Time{}, fmt.Errorf("unknown month %q", m[1])
+	}
+	day, _ := strconv.Atoi(m[2])
+	hour, _ := strconv.Atoi(m[3])
+	minute := 0
+	if m[4] != "" {
+		minute, _ = strconv.Atoi(m[4])
+	}
+	ap := strings.ToLower(m[5])
+	if ap == "pm" && hour != 12 {
+		hour += 12
+	} else if ap == "am" && hour == 12 {
+		hour = 0
+	}
+	now := time.Now().In(loc)
+	t := time.Date(now.Year(), mon, day, hour, minute, 0, 0, loc)
+	if now.Sub(t) > 10*24*time.Hour {
+		t = t.AddDate(1, 0, 0)
+	}
+	return t.In(time.Local), nil
 }
 
 // HasReset reports whether the parsed reset time has elapsed.
